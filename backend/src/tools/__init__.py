@@ -50,9 +50,14 @@ from .product_tools import (
 from .sql_tool import SQL_TOOLS, get_database_schema, run_readonly_sql
 from .write_tools import (
     WRITE_TOOLS,
+    bulk_update_order_status,
     create_customer,
+    create_order,
     create_product,
+    toggle_product_active,
+    update_customer,
     update_order_status,
+    update_product,
     update_product_price,
     update_product_stock,
 )
@@ -87,9 +92,11 @@ __all__ = [
     "READ_ONLY_TOOLS",
     "SQL_TOOLS",
     "WRITE_TOOLS",
+    "bulk_update_order_status",
     "clear_dashboard_widgets",
     "compare_periods",
     "create_customer",
+    "create_order",
     "create_product",
     "delete_dashboard_widget",
     "get_brand_performance",
@@ -122,7 +129,10 @@ __all__ = [
     "run_readonly_sql",
     "search_customers",
     "search_products",
+    "toggle_product_active",
+    "update_customer",
     "update_order_status",
+    "update_product",
     "update_product_price",
     "update_product_stock",
 ]

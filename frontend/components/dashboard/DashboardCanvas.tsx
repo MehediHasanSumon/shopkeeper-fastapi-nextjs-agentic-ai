@@ -236,7 +236,7 @@ export function DashboardCanvas() {
             className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs font-medium text-[var(--ink-primary)] transition-colors hover:bg-[var(--surface-subtle)]"
           >
             <Move className="h-3.5 w-3.5 text-teal-600" />
-            <span>{moveMode ? "Exit Move Mode" : "Move (Drag & Drop)"}</span>
+            <span>{moveMode ? "Done Moving" : "Move"}</span>
           </button>
 
           <button
@@ -251,7 +251,7 @@ export function DashboardCanvas() {
             {contextMenu.widget.pinned ? (
               <>
                 <PinOff className="h-3.5 w-3.5 text-amber-600" />
-                <span>Unpin Widget</span>
+                <span>Unpin</span>
               </>
             ) : (
               <>
@@ -273,7 +273,7 @@ export function DashboardCanvas() {
             className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs font-medium text-rose-600 transition-colors hover:bg-rose-50 dark:text-rose-400 dark:hover:bg-rose-950/40"
           >
             <Trash2 className="h-3.5 w-3.5" />
-            <span>Delete Widget</span>
+            <span>Delete</span>
           </button>
         </div>
       )}

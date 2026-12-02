@@ -77,18 +77,26 @@ def get_business_kpis(days: int | None = None) -> dict[str, Any]:
             ).one()
 
             total_customers = db.scalar(select(func.count(Customer.id))) or 0
-            total_products = db.scalar(select(func.count(Product.id))) or 0
-            active_products = (
-                db.scalar(select(func.count(Product.id)).where(Product.is_active.is_(True))) or 0
-            )
-            low_stock_count = (
-                db.scalar(
-                    select(func.count(Product.id)).where(
-                        Product.is_active.is_(True), Product.stock_qty <= 15
-                    )
+            product_stats = db.execute(
+                select(
+                    func.count(Product.id).label("total_products"),
+                    func.coalesce(
+                        func.sum(case((Product.is_active.is_(True), 1), else_=0)), 0
+                    ).label("active_products"),
+                    func.coalesce(
+                        func.sum(
+                            case(
+                                (
+                                    (Product.is_active.is_(True)) & (Product.stock_qty <= 15),
+                                    1,
+                                ),
+                                else_=0,
+                            )
+                        ),
+                        0,
+                    ).label("low_stock_products"),
                 )
-                or 0
-            )
+            ).one()
 
             revenue = to_float(order_stats.total_revenue)
             fulfilled = int(order_stats.fulfilled_orders or 0)
@@ -104,9 +112,9 @@ def get_business_kpis(days: int | None = None) -> dict[str, Any]:
                     "cancelled_or_refunded_orders": int(order_stats.cancelled_or_refunded or 0),
                     "average_order_value": aov,
                     "total_customers": int(total_customers),
-                    "total_products": int(total_products),
-                    "active_products": int(active_products),
-                    "low_stock_products": int(low_stock_count),
+                    "total_products": int(product_stats.total_products or 0),
+                    "active_products": int(product_stats.active_products or 0),
+                    "low_stock_products": int(product_stats.low_stock_products or 0),
                 },
             )
     except Exception as exc:
@@ -443,42 +451,52 @@ def compare_periods(days: int = 30) -> dict[str, Any]:
         current_start = now - timedelta(days=days)
         previous_start = now - timedelta(days=days * 2)
 
-        def fetch_metrics(db, start_dt, end_dt) -> dict[str, float | int]:
+        with session_local() as db:
+            is_curr = Order.ordered_at >= current_start
+            is_prev = (Order.ordered_at >= previous_start) & (Order.ordered_at < current_start)
+            is_rev = Order.status.in_(REVENUE_STATUSES)
+
             res = db.execute(
                 select(
-                    func.count(Order.id).label("orders"),
+                    func.coalesce(func.sum(case((is_curr, 1), else_=0)), 0).label("c_orders"),
                     func.coalesce(
-                        func.sum(
-                            case(
-                                (Order.status.in_(REVENUE_STATUSES), Order.total_amount),
-                                else_=0,
-                            )
-                        ),
-                        0,
-                    ).label("revenue"),
+                        func.sum(case((is_curr & is_rev, 1), else_=0)), 0
+                    ).label("c_fulfilled"),
                     func.coalesce(
-                        func.sum(case((Order.status.in_(REVENUE_STATUSES), 1), else_=0)),
-                        0,
-                    ).label("fulfilled"),
-                ).where(Order.ordered_at >= start_dt, Order.ordered_at < end_dt)
+                        func.sum(case((is_curr & is_rev, Order.total_amount), else_=0)), 0
+                    ).label("c_revenue"),
+                    func.coalesce(func.sum(case((is_prev, 1), else_=0)), 0).label("p_orders"),
+                    func.coalesce(
+                        func.sum(case((is_prev & is_rev, 1), else_=0)), 0
+                    ).label("p_fulfilled"),
+                    func.coalesce(
+                        func.sum(case((is_prev & is_rev, Order.total_amount), else_=0)), 0
+                    ).label("p_revenue"),
+                ).where(Order.ordered_at >= previous_start, Order.ordered_at < now)
             ).one()
-            rev = to_float(res.revenue)
-            fulfilled = int(res.fulfilled or 0)
-            return {
-                "orders": int(res.orders or 0),
-                "fulfilled_orders": fulfilled,
-                "revenue": rev,
-                "aov": round(rev / fulfilled, 2) if fulfilled > 0 else 0.0,
+
+            c_rev = to_float(res.c_revenue)
+            c_ful = int(res.c_fulfilled or 0)
+            p_rev = to_float(res.p_revenue)
+            p_ful = int(res.p_fulfilled or 0)
+
+            current = {
+                "orders": int(res.c_orders or 0),
+                "fulfilled_orders": c_ful,
+                "revenue": c_rev,
+                "aov": round(c_rev / c_ful, 2) if c_ful > 0 else 0.0,
+            }
+            previous = {
+                "orders": int(res.p_orders or 0),
+                "fulfilled_orders": p_ful,
+                "revenue": p_rev,
+                "aov": round(p_rev / p_ful, 2) if p_ful > 0 else 0.0,
             }
 
         def pct_change(curr: float, prev: float) -> float | None:
             if prev == 0:
                 return None
             return round(((curr - prev) / prev) * 100, 1)
-
-        with session_local() as db:
-            current = fetch_metrics(db, current_start, now)
-            previous = fetch_metrics(db, previous_start, current_start)
 
         return ok_response(
             window_days=days,

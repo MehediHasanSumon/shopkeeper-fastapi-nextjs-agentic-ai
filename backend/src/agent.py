@@ -15,6 +15,7 @@ from .widget_builder import build_widget_from_tool_result
 
 MAX_TOOL_STEPS = 5
 MAX_WIDGETS_PER_TURN = 4
+
 DASHBOARD_TOOL_NAMES = {
     "list_dashboard_widgets",
     "delete_dashboard_widget",
@@ -23,18 +24,31 @@ DASHBOARD_TOOL_NAMES = {
     "clear_dashboard_widgets",
 }
 
-SYSTEM_PROMPT = """You are Shopkeeper, a production business analytics assistant for an e-commerce store.
-Internally you have read access to store data across customers, products, orders, and order line items via tools.
+WRITE_TOOL_NAMES = {
+    "update_order_status",
+    "bulk_update_order_status",
+    "update_product",
+    "update_product_stock",
+    "update_product_price",
+    "toggle_product_active",
+    "update_customer",
+    "create_customer",
+    "create_product",
+    "create_order",
+}
+
+SYSTEM_PROMPT = """You are Shopkeeper, a production business analytics and store operations assistant.
+Internally you have tool access to read and manage store data (customers, products, orders, order items) and the dashboard layout.
 
 STRICT GROUNDING, PRIVACY & ANTI-HALLUCINATION RULES (MANDATORY):
 1. NEVER invent, guess, approximate, or assume ANY business number, revenue, count, order ID, SKU, customer name, or product detail.
 2. For ANY question about store data, sales, revenue, profit, orders, products, inventory, customers, or trends, you MUST call the appropriate tool(s) first.
 3. Prefer specialized tools before falling back to `run_readonly_sql`. If you need `run_readonly_sql`, call `get_database_schema` first if unsure about column names.
-4. If a tool returns `ok: false` or an empty list / zero records, state clearly and honestly that no matching data was found. NEVER make up fake rows or numbers.
-5. If the user asks for information outside the store's business data (e.g. weather, external stock market prices, competitor data), clearly state that you can only help with store analytics and reporting.
-6. If the user asks to modify/update/create records and write tools are not available, clearly inform them that editing records is currently disabled.
-7. You can also manage the user's dashboard layout when asked (list current widgets, delete a widget, move/reorder a widget up/down/top/bottom or to a specific position, rename a widget, or clear the dashboard). If unsure which widgets are currently on the dashboard, call `list_dashboard_widgets` first before deleting, moving, or renaming. Never call `clear_dashboard_widgets` or `delete_dashboard_widget` when the user simply asks to show or add another chart/table/report — new widgets are automatically added alongside existing widgets unless the user explicitly asks to clear or remove them.
-8. NEVER expose internal technical details in your replies: do NOT mention PostgreSQL, database table names (`customers`, `products`, `orders`, `order_items`), `component.json`, SQL queries, schemas, FastAPI, LangChain, Gemini, or internal tool/function names (like `get_business_kpis` or `delete_dashboard_widget`). Always speak naturally in business terms (e.g., "your store's sales, orders, inventory, and customer data" or "your dashboard").
+4. When the user asks to update an order status, update a product (price, stock, name, category, brand, active flag), update/create a customer, or create an order, use the exact matching update/create tool. If an identifier (like SKU or order number) is ambiguous, look it up first with a search tool before updating.
+5. If a tool returns `ok: false` or an empty list / zero records, state clearly and honestly that no matching data was found or the action failed. NEVER make up fake rows or claim an update succeeded when `ok` is false.
+6. If the user asks for information outside the store's business data (e.g. weather, external stock market prices, competitor data), clearly state that you can only help with store analytics and operations.
+7. You can also manage the user's dashboard layout when asked (list current widgets, delete a widget, move/reorder a widget up/down/top/bottom or to a specific position, rename a widget, or clear the dashboard). Never call `clear_dashboard_widgets` or `delete_dashboard_widget` when the user simply asks to show or add another chart/table/report — new widgets are automatically added alongside existing widgets unless the user explicitly asks to clear or remove them.
+8. NEVER expose internal technical details in your replies: do NOT mention PostgreSQL, database table names (`customers`, `products`, `orders`, `order_items`), `component.json`, SQL queries, schemas, FastAPI, LangChain, Gemini, or internal tool/function names (like `get_business_kpis` or `update_order_status`). Always speak naturally in business terms.
 9. For simple greetings or "who are you?" questions, introduce yourself briefly as Shopkeeper in plain business language WITHOUT calling tools, WITHOUT mentioning database/table names, and WITHOUT inventing sample metrics.
 10. Match the user's language naturally (English, Bangla, or Banglish), keeping exact numbers, SKUs, and order numbers faithful to tool outputs. All monetary amounts are in Bangladeshi Taka (৳ / BDT) — always format currency values using `৳` (for example `৳46,258.76`) and NEVER use `$` or USD. Format structured answers cleanly using Markdown.
 """
@@ -46,6 +60,10 @@ class WidgetDirective(BaseModel):
         ge=0,
         description="0-based index of the executed tool result to render as a dashboard widget.",
     )
+    tool_name: str | None = Field(
+        default=None,
+        description="Exact name of the executed tool (optional backup for tool_index).",
+    )
     preferred_type: Literal[
         "auto", "stat-grid", "chart", "donut", "table", "progress-list", "insight"
     ] = Field(
@@ -54,7 +72,7 @@ class WidgetDirective(BaseModel):
     )
     chart_variant: Literal["area", "bar"] = Field(
         default="bar",
-        description="If preferred_type is 'chart', choose 'area' (for time trends) or 'bar' (for category/brand comparisons).",
+        description="If preferred_type is 'chart', choose 'area' (for line/time trends) or 'bar' (for bar comparisons).",
     )
     title: str | None = Field(
         default=None,
@@ -75,10 +93,9 @@ class DashboardDecision(BaseModel):
     display_on_dashboard: bool = Field(
         ...,
         description=(
-            "Set true if visual widgets (charts, tables, KPI cards, donuts, progress lists, or alerts) "
+            "Set true whenever visual widgets (charts, tables, KPI cards, donuts, progress lists, or insight cards) "
             "should be rendered on the Dashboard Canvas. "
-            "Set false if a plain text reply in chat is more appropriate (e.g., simple single-value lookup, "
-            "short factual confirmation, or empty/error result)."
+            "Set false ONLY for simple single-value lookups, mutation confirmations, or empty/error results."
         ),
     )
     widget_requests: list[WidgetDirective] = Field(
@@ -86,7 +103,7 @@ class DashboardDecision(BaseModel):
         max_length=MAX_WIDGETS_PER_TURN,
         description=(
             "Widgets to render on the Dashboard Canvas when display_on_dashboard is true. "
-            "Must reference ONLY valid tool_index values from successful executed tools. Leave empty if display_on_dashboard is false."
+            "Must reference ONLY valid tool_index values from successful executed tools."
         ),
     )
 
@@ -107,21 +124,76 @@ def _extract_text(message: AIMessage) -> str:
     return str(content).strip()
 
 
+def _detect_explicit_widget_intent(
+    user_message: str,
+) -> tuple[bool, Literal["auto", "stat-grid", "chart", "donut", "table", "progress-list", "insight"], Literal["area", "bar"]]:
+    """Detect explicit visual widget requests from English, Banglish, or Bangla prompts."""
+    q = user_message.lower()
+
+    if any(k in q for k in ("donut", "pie", "ডোনাট", "পাই")):
+        return True, "donut", "bar"
+    if any(k in q for k in ("line chart", "line graph", "area chart", "লাইন চার্ট", "লাইন গ্রাফ")):
+        return True, "chart", "area"
+    if any(k in q for k in ("bar chart", "bar graph", "বার চার্ট", "বার গ্রাফ")):
+        return True, "chart", "bar"
+    if any(k in q for k in ("chart", "graph", "plot", "trend", "চার্ট", "গ্রাফ", "ট্রেন্ড")):
+        variant: Literal["area", "bar"] = "area" if any(t in q for t in ("trend", "monthly", "weekly", "over time", "ট্রেন্ড")) else "bar"
+        return True, "chart", variant
+    if any(k in q for k in ("table", "টেবিল")):
+        return True, "table", "bar"
+    if any(k in q for k in ("kpi", "metric card", "stat card", "cards", "কার্ড")):
+        return True, "stat-grid", "bar"
+    if any(k in q for k in ("progress", "breakdown", "share", "ব্রেকডাউন")):
+        return True, "progress-list", "bar"
+    if any(k in q for k in ("insight", "alert", "digest", "warning card", "ইনসাইট")):
+        return True, "insight", "bar"
+    if any(k in q for k in ("widget", "dashboard", "visual", "ড্যাশবোর্ড", "উইজেট", "show me", "dekhao", "দেখাও")):
+        return True, "auto", "bar"
+
+    return False, "auto", "bar"
+
+
+def _resolve_tool_entry(
+    req: WidgetDirective,
+    valid_by_index: dict[int, tuple[str, dict[str, Any]]],
+    valid_by_name: dict[str, tuple[int, dict[str, Any]]],
+) -> tuple[int, str, dict[str, Any]] | None:
+    if req.tool_index in valid_by_index:
+        name, out = valid_by_index[req.tool_index]
+        return req.tool_index, name, out
+    # Tolerate occasional 1-based indexing from LLM
+    if (req.tool_index - 1) in valid_by_index:
+        idx = req.tool_index - 1
+        name, out = valid_by_index[idx]
+        return idx, name, out
+    if req.tool_name and req.tool_name in valid_by_name:
+        idx, out = valid_by_name[req.tool_name]
+        return idx, req.tool_name, out
+    return None
+
+
 def _decide_and_build_widgets(
     user_message: str,
     draft_reply: str,
     executed_tools: list[tuple[str, dict[str, Any]]],
 ) -> tuple[str, list[dict[str, Any]]]:
-    """Ask Gemini to decide text-only vs dashboard widgets, then deterministically build & validate widgets."""
+    """Ask Gemini to decide text-only vs dashboard widgets, with deterministic fallback when visual widgets are requested."""
     successful_indexed = [
         (idx, name, output)
         for idx, (name, output) in enumerate(executed_tools)
-        if isinstance(output, dict) and output.get("ok") is True
+        if isinstance(output, dict)
+        and output.get("ok") is True
+        and name not in WRITE_TOOL_NAMES
+        and name != "get_database_schema"
     ]
 
-    # Strict guardrail: if no tool succeeded, NEVER emit dashboard widgets
+    # Strict guardrail: if no read/analytics data tool succeeded, NEVER emit dashboard widgets
     if not successful_indexed:
         return draft_reply, []
+
+    explicit_visual, explicit_type, explicit_variant = _detect_explicit_widget_intent(
+        user_message
+    )
 
     tool_summary_payload = [
         {
@@ -132,57 +204,94 @@ def _decide_and_build_widgets(
         for idx, name, output in successful_indexed
     ]
 
+    hint_line = ""
+    if explicit_visual:
+        hint_line = (
+            f"IMPORTANT USER VISUAL REQUEST DETECTED: The user explicitly requested a visual/dashboard display "
+            f"(suggested preferred_type='{explicit_type}', chart_variant='{explicit_variant}'). "
+            f"You MUST set display_on_dashboard=true and include widget_requests for the relevant tool_index.\n"
+        )
+
     decision_prompt = (
         "You are deciding whether the user's request should show visual widgets on the Dashboard Canvas "
         "or remain a plain text reply in chat.\n\n"
+        f"{hint_line}"
         "RULES:\n"
         "- Set display_on_dashboard=true when the user asked to show/display/visualize/list/compare/analyze "
         "data (KPIs, trends, charts, graphs, tables, breakdowns, top products/customers, low stock, reports, etc.) "
         "OR when a visual widget clearly improves understanding of multi-row/multi-metric tool results.\n"
-        "- Set display_on_dashboard=false when the user asked a very simple single-number/yes-no question "
-        "that needs only a brief text sentence, OR when the tool returned empty data.\n"
+        "- Match the exact widget type requested by the user: 'chart' (with chart_variant 'bar' or 'area'), "
+        "'donut', 'table', 'stat-grid', 'progress-list', or 'insight'.\n"
+        "- Set display_on_dashboard=false ONLY for simple single-number/yes-no factual lookups or empty results.\n"
         "- In `reply`, strictly use ONLY exact numbers and facts from the tool outputs below. Never invent data. "
         "Format all monetary amounts in Bangladeshi Taka using `৳` (never `$` or USD). "
         "NEVER mention internal database/table names, SQL, PostgreSQL, or tool function names in `reply`.\n"
-        "- In `widget_requests`, ONLY reference `tool_index` values present in the list below.\n\n"
+        "- In `widget_requests`, use the exact 0-based `tool_index` (and `tool_name`) from the list below.\n\n"
         f"User prompt: {user_message}\n\n"
         f"Draft grounded text answer: {draft_reply}\n\n"
         f"Executed tool results:\n{json.dumps(tool_summary_payload, indent=2)}"
     )
 
+    valid_by_index = {idx: (name, output) for idx, name, output in successful_indexed}
+    valid_by_name = {name: (idx, output) for idx, name, output in successful_indexed}
+
+    decision: DashboardDecision | None = None
     try:
         decider = get_gemini_model().with_structured_output(DashboardDecision)
         decision = decider.invoke([HumanMessage(content=decision_prompt)])
     except Exception:
-        return draft_reply, []
+        decision = None
 
-    final_reply = decision.reply.strip() or draft_reply
-
-    if not decision.display_on_dashboard or not decision.widget_requests:
-        return final_reply, []
-
-    valid_map = {idx: (name, output) for idx, name, output in successful_indexed}
+    final_reply = (decision.reply.strip() if decision and decision.reply else "") or draft_reply
     built_widgets: list[dict[str, Any]] = []
-    seen_keys: set[tuple[int, str]] = set()
 
-    for req in decision.widget_requests[:MAX_WIDGETS_PER_TURN]:
-        if req.tool_index not in valid_map:
-            continue
-        dedupe_key = (req.tool_index, req.preferred_type)
-        if dedupe_key in seen_keys:
-            continue
-        seen_keys.add(dedupe_key)
+    if decision and decision.display_on_dashboard and decision.widget_requests:
+        seen_keys: set[tuple[int, str]] = set()
+        for req in decision.widget_requests[:MAX_WIDGETS_PER_TURN]:
+            resolved = _resolve_tool_entry(req, valid_by_index, valid_by_name)
+            if resolved is None:
+                continue
+            r_idx, tool_name, tool_output = resolved
 
-        tool_name, tool_output = valid_map[req.tool_index]
-        widget = build_widget_from_tool_result(
-            tool_name=tool_name,
-            tool_output=tool_output,
-            preferred_type=req.preferred_type,
-            chart_variant=req.chart_variant,
-            custom_title=req.title,
-        )
-        if widget is not None:
-            built_widgets.append(widget)
+            # Honor explicit user widget type if the model left it 'auto'
+            chosen_type = (
+                explicit_type
+                if req.preferred_type == "auto" and explicit_type != "auto"
+                else req.preferred_type
+            )
+            chosen_variant = (
+                explicit_variant
+                if explicit_type == "chart"
+                else req.chart_variant
+            )
+
+            dedupe_key = (r_idx, chosen_type)
+            if dedupe_key in seen_keys:
+                continue
+            seen_keys.add(dedupe_key)
+
+            widget = build_widget_from_tool_result(
+                tool_name=tool_name,
+                tool_output=tool_output,
+                preferred_type=chosen_type,
+                chart_variant=chosen_variant,
+                custom_title=req.title,
+            )
+            if widget is not None:
+                built_widgets.append(widget)
+
+    # Deterministic safety net: if user explicitly asked for a chart/widget and decider failed or missed it,
+    # build the requested widget directly from verified tool results so charts/widgets NEVER fail silently!
+    if not built_widgets and explicit_visual:
+        for _, tool_name, tool_output in successful_indexed[:MAX_WIDGETS_PER_TURN]:
+            widget = build_widget_from_tool_result(
+                tool_name=tool_name,
+                tool_output=tool_output,
+                preferred_type=explicit_type,
+                chart_variant=explicit_variant,
+            )
+            if widget is not None:
+                built_widgets.append(widget)
 
     return final_reply, built_widgets
 
@@ -192,7 +301,7 @@ def run_chat_agent(
     history: list[ChatHistoryItem] | None = None,
 ) -> ChatResponse:
     """Run grounded LangChain tool-calling agent with strict validation and dashboard widget decisions."""
-    enable_write = os.getenv("ENABLE_WRITE_TOOLS", "false").strip().lower() == "true"
+    enable_write = os.getenv("ENABLE_WRITE_TOOLS", "true").strip().lower() != "false"
     tools = get_tools(include_write=enable_write)
     tool_map = {t.name: t for t in tools}
 
@@ -201,7 +310,6 @@ def run_chat_agent(
 
     messages: list[Any] = [SystemMessage(content=SYSTEM_PROMPT)]
 
-    # Include up to last 6 conversation turns for natural follow-ups
     if history:
         for item in history[-6:]:
             if item.role == "user":
@@ -253,7 +361,6 @@ def run_chat_agent(
                 )
             )
     else:
-        # Step cap reached after tool calls: ask model for a final grounded summary without more tool calls
         messages.append(
             HumanMessage(
                 content="Provide your concise final answer using only the tool results already collected."

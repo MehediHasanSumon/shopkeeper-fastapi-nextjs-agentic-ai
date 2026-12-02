@@ -16,9 +16,71 @@ PALETTE = [
     "#14b8a6",
 ]
 
+CURRENCY_KEY_HINTS = (
+    "revenue",
+    "price",
+    "cost",
+    "amount",
+    "spend",
+    "profit",
+    "subtotal",
+    "discount",
+    "value",
+    "ltv",
+    "capital",
+    "volume",
+    "aov",
+    "cogs",
+)
+
+LABEL_KEY_PRIORITY = (
+    "period",
+    "month",
+    "category",
+    "brand",
+    "region",
+    "status",
+    "segment",
+    "payment_method",
+    "full_name",
+    "customer_name",
+    "name",
+    "product_name",
+    "sku",
+    "order_number",
+)
+
+METRIC_KEY_PRIORITY = (
+    "revenue",
+    "net_profit",
+    "total_spend",
+    "total_amount",
+    "total_volume",
+    "lost_value",
+    "lost_revenue",
+    "tied_up_capital",
+    "estimated_reorder_cost",
+    "units_sold",
+    "recommended_reorder_qty",
+    "orders",
+    "order_count",
+    "count",
+    "stock_qty",
+    "current_stock",
+    "price",
+    "customers",
+)
+
 
 def _uid(prefix: str) -> str:
     return f"{prefix}-{uuid.uuid4().hex[:6]}"
+
+
+def _is_currency_key(key: str) -> bool:
+    kl = key.lower()
+    if "count" in kl or "pct" in kl or "rate" in kl or "qty" in kl or "days" in kl:
+        return False
+    return any(h in kl for h in CURRENCY_KEY_HINTS)
 
 
 def _fmt_currency(val: float | int) -> str:
@@ -28,6 +90,78 @@ def _fmt_currency(val: float | int) -> str:
     if abs(v) >= 1_000:
         return f"৳{v:,.2f}" if v % 1 else f"৳{v:,.0f}"
     return f"৳{v:,.2f}"
+
+
+def _extract_rows_from_tool_output(tool_output: dict[str, Any]) -> list[dict[str, Any]]:
+    for key in (
+        "rows",
+        "series",
+        "monthly",
+        "categories",
+        "brands",
+        "regions",
+        "methods",
+        "segments",
+        "breakdown",
+        "orders",
+        "products",
+        "customers",
+        "recommendations",
+        "by_status",
+        "top_affected_categories",
+    ):
+        val = tool_output.get(key)
+        if isinstance(val, list) and val and isinstance(val[0], dict):
+            return val
+    order = tool_output.get("order")
+    if isinstance(order, dict) and isinstance(order.get("items"), list) and order["items"]:
+        return order["items"]
+    return []
+
+
+def _pick_label_and_metric_keys(
+    rows: list[dict[str, Any]],
+) -> tuple[str | None, str | None, str | None]:
+    if not rows:
+        return None, None, None
+    sample = rows[0]
+    keys = [k for k in sample.keys() if k != "id"]
+
+    label_key = None
+    for candidate in LABEL_KEY_PRIORITY:
+        if candidate in sample and isinstance(sample[candidate], str):
+            label_key = candidate
+            break
+    if label_key is None:
+        for k in keys:
+            if isinstance(sample[k], str):
+                label_key = k
+                break
+
+    numeric_keys = [
+        k
+        for k in keys
+        if k != label_key
+        and not isinstance(sample[k], bool)
+        and isinstance(sample[k], (int, float))
+        and not k.endswith("_id")
+    ]
+
+    primary_key = None
+    for candidate in METRIC_KEY_PRIORITY:
+        if candidate in numeric_keys:
+            primary_key = candidate
+            break
+    if primary_key is None and numeric_keys:
+        primary_key = numeric_keys[0]
+
+    secondary_key = None
+    if primary_key == "revenue" and "net_profit" in numeric_keys:
+        secondary_key = "net_profit"
+    elif primary_key == "revenue" and "cogs" in numeric_keys:
+        secondary_key = "cogs"
+
+    return label_key, primary_key, secondary_key
 
 
 def _build_generic_table(
@@ -46,6 +180,8 @@ def _build_generic_table(
         for k, v in r.items():
             if v is None:
                 clean[k] = "—"
+            elif isinstance(v, bool):
+                clean[k] = "Active" if v else "Inactive"
             elif isinstance(v, (str, int, float)):
                 clean[k] = v
             else:
@@ -59,7 +195,7 @@ def _build_generic_table(
             kl = k.lower()
             fmt = "text"
             align = "left"
-            if any(w in kl for w in ("revenue", "price", "cost", "amount", "spend", "profit", "subtotal", "discount", "value", "ltv", "capital")):
+            if _is_currency_key(kl):
                 fmt = "currency"
                 align = "right"
             elif any(w in kl for w in ("count", "qty", "stock", "units", "orders", "customers")):
@@ -67,7 +203,7 @@ def _build_generic_table(
                 align = "right"
             elif any(w in kl for w in ("sku", "order_number", "session")):
                 fmt = "mono"
-            elif kl in ("status", "segment"):
+            elif kl in ("status", "segment", "is_active"):
                 fmt = "badge"
             columns.append(
                 {
@@ -92,6 +228,181 @@ def _build_generic_table(
     )
 
 
+def _build_generic_chart(
+    rows: list[dict[str, Any]],
+    title: str,
+    subtitle: str,
+    variant: Literal["area", "bar"] = "bar",
+) -> dict[str, Any] | None:
+    label_key, primary_key, secondary_key = _pick_label_and_metric_keys(rows)
+    if not label_key or not primary_key:
+        return None
+
+    is_curr = _is_currency_key(primary_key)
+    primary_label = f"{primary_key.replace('_', ' ').title()}{' (৳)' if is_curr else ''}"
+    secondary_label = (
+        f"{secondary_key.replace('_', ' ').title()}{' (৳)' if _is_currency_key(secondary_key) else ''}"
+        if secondary_key
+        else None
+    )
+
+    points = []
+    for r in rows[:15]:
+        raw_label = str(r.get(label_key, "Item"))
+        short_label = raw_label[:16] + ("…" if len(raw_label) > 16 else "")
+        pt: dict[str, Any] = {
+            "label": short_label,
+            "primary": round(float(r.get(primary_key) or 0), 2),
+        }
+        if secondary_key:
+            pt["secondary"] = round(float(r.get(secondary_key) or 0), 2)
+        points.append(pt)
+
+    if not points:
+        return None
+
+    return validate_widget_spec(
+        {
+            "id": _uid("chart"),
+            "type": "chart",
+            "title": title,
+            "subtitle": subtitle,
+            "variant": variant,
+            "allowVariantSwitch": True,
+            "primaryLabel": primary_label,
+            "secondaryLabel": secondary_label,
+            "valuePrefix": "৳" if is_curr else "",
+            "data": points,
+        }
+    )
+
+
+def _build_generic_donut(
+    rows: list[dict[str, Any]],
+    title: str,
+    subtitle: str,
+) -> dict[str, Any] | None:
+    label_key, primary_key, _ = _pick_label_and_metric_keys(rows)
+    if not label_key or not primary_key:
+        return None
+
+    is_curr = _is_currency_key(primary_key)
+    top_rows = rows[:8]
+    slices = []
+    total = 0.0
+    for idx, r in enumerate(top_rows):
+        val = max(0.0, round(float(r.get(primary_key) or 0), 2))
+        total += val
+        slices.append(
+            {
+                "id": f"sl-{idx}",
+                "label": str(r.get(label_key, f"Item {idx + 1}"))[:40],
+                "value": val,
+                "color": PALETTE[idx % len(PALETTE)],
+            }
+        )
+
+    if not slices or total <= 0:
+        return None
+
+    center_value = _fmt_currency(total) if is_curr else f"{int(round(total)):,}"
+    center_label = primary_key.replace("_", " ").title()
+
+    return validate_widget_spec(
+        {
+            "id": _uid("donut"),
+            "type": "donut",
+            "title": title,
+            "subtitle": subtitle,
+            "centerLabel": center_label[:40],
+            "centerValue": center_value,
+            "slices": slices,
+        }
+    )
+
+
+def _build_generic_progress_list(
+    rows: list[dict[str, Any]],
+    title: str,
+    subtitle: str,
+) -> dict[str, Any] | None:
+    label_key, primary_key, _ = _pick_label_and_metric_keys(rows)
+    if not label_key or not primary_key:
+        return None
+
+    is_curr = _is_currency_key(primary_key)
+    top_rows = rows[:10]
+    max_val = max((float(r.get(primary_key) or 0) for r in top_rows), default=1.0) or 1.0
+
+    items = []
+    for idx, r in enumerate(top_rows):
+        val = max(0.0, round(float(r.get(primary_key) or 0), 2))
+        items.append(
+            {
+                "id": f"pr-{idx}",
+                "label": str(r.get(label_key, f"Item {idx + 1}"))[:70],
+                "value": val,
+                "maxValue": max_val,
+                "displayValue": _fmt_currency(val) if is_curr else f"{int(round(val)):,}",
+                "color": PALETTE[idx % len(PALETTE)],
+            }
+        )
+
+    if not items:
+        return None
+
+    return validate_widget_spec(
+        {
+            "id": _uid("prog"),
+            "type": "progress-list",
+            "title": title,
+            "subtitle": subtitle,
+            "items": items,
+        }
+    )
+
+
+def _build_generic_insight(
+    tool_name: str,
+    tool_output: dict[str, Any],
+    title: str,
+) -> dict[str, Any] | None:
+    rows = _extract_rows_from_tool_output(tool_output)
+    highlights: list[str] = []
+    if rows:
+        label_key, primary_key, _ = _pick_label_and_metric_keys(rows)
+        if label_key and primary_key:
+            is_curr = _is_currency_key(primary_key)
+            for r in rows[:4]:
+                val = r.get(primary_key, 0)
+                val_str = _fmt_currency(val) if is_curr else str(val)
+                highlights.append(f"{r.get(label_key)}: {val_str}")
+
+    if not highlights:
+        for k, v in tool_output.items():
+            if k in ("ok", "period", "days", "count") or isinstance(v, (dict, list)):
+                continue
+            val_str = _fmt_currency(v) if isinstance(v, (int, float)) and _is_currency_key(k) else str(v)
+            highlights.append(f"{k.replace('_', ' ').title()}: {val_str}")
+            if len(highlights) >= 4:
+                break
+
+    if not highlights:
+        return None
+
+    return validate_widget_spec(
+        {
+            "id": _uid("ins"),
+            "type": "insight",
+            "title": title,
+            "badge": "Store Summary",
+            "tone": "info",
+            "summary": f"Key highlights from {tool_name.replace('_', ' ')}.",
+            "highlights": highlights,
+        }
+    )
+
+
 def build_widget_from_tool_result(
     tool_name: str,
     tool_output: dict[str, Any],
@@ -99,13 +410,15 @@ def build_widget_from_tool_result(
     chart_variant: Literal["area", "bar"] = "bar",
     custom_title: str | None = None,
 ) -> dict[str, Any] | None:
-    """Deterministically build a strictly validated WidgetSpec directly from verified PostgreSQL tool output.
+    """Deterministically build a strictly validated WidgetSpec directly from verified tool output.
 
-    Because values are extracted directly from the real tool result dict, the LLM cannot hallucinate
-    numbers or fabricate rows onto the dashboard canvas.
+    Supports flexible rendering into chart (area/bar), donut, progress-list, table, stat-grid,
+    or insight card while guaranteeing 100% real database numbers.
     """
     if not isinstance(tool_output, dict) or not tool_output.get("ok"):
         return None
+
+    default_title = custom_title or tool_name.replace("_", " ").replace("get ", "").title()
 
     # 1. Business KPIs -> stat-grid
     if tool_name == "get_business_kpis":
@@ -214,11 +527,23 @@ def build_widget_from_tool_result(
             }
         )
 
-    # 3. Revenue Trend -> chart (area or bar)
+    # 3. Revenue Trend -> chart (area/bar), table, or progress-list
     if tool_name == "get_revenue_trend":
         series = tool_output.get("series") or []
         if not series:
             return None
+        if preferred_type == "table":
+            return _build_generic_table(
+                series,
+                title=custom_title or "Revenue Trend",
+                subtitle=f"Grouped by {tool_output.get('granularity', 'month')}",
+            )
+        if preferred_type == "progress-list":
+            return _build_generic_progress_list(
+                series,
+                title=custom_title or "Revenue by Period",
+                subtitle=f"Grouped by {tool_output.get('granularity', 'month')}",
+            )
         variant = "area" if preferred_type == "auto" else chart_variant
         return validate_widget_spec(
             {
@@ -237,10 +562,16 @@ def build_widget_from_tool_result(
             }
         )
 
-    # 4. Profit Summary -> chart (Revenue vs Net Profit)
+    # 4. Profit Summary -> chart, stat-grid, or table
     if tool_name == "get_profit_summary":
         monthly = tool_output.get("monthly") or []
         summary = tool_output.get("summary") or {}
+        if monthly and preferred_type == "table":
+            return _build_generic_table(
+                monthly,
+                title=custom_title or "Monthly Profitability",
+                subtitle=f"Overall Margin: {summary.get('margin_pct', 0)}%",
+            )
         if monthly and preferred_type in ("auto", "chart"):
             return validate_widget_spec(
                 {
@@ -306,25 +637,10 @@ def build_widget_from_tool_result(
         if not cats:
             return None
         if preferred_type == "donut":
-            total_rev = sum(float(c["revenue"]) for c in cats)
-            return validate_widget_spec(
-                {
-                    "id": _uid("cat-donut"),
-                    "type": "donut",
-                    "title": custom_title or "Revenue by Category",
-                    "subtitle": "Share of fulfilled revenue",
-                    "centerLabel": "Total Revenue",
-                    "centerValue": _fmt_currency(total_rev),
-                    "slices": [
-                        {
-                            "id": f"cat-{i}",
-                            "label": str(c["category"]),
-                            "value": round(float(c["revenue"]), 2),
-                            "color": PALETTE[i % len(PALETTE)],
-                        }
-                        for i, c in enumerate(cats[:8])
-                    ],
-                }
+            return _build_generic_donut(
+                cats,
+                title=custom_title or "Revenue by Category",
+                subtitle="Share of fulfilled revenue",
             )
         if preferred_type == "progress-list":
             max_rev = max((float(c["revenue"]) for c in cats), default=1.0) or 1.0
@@ -360,7 +676,7 @@ def build_widget_from_tool_result(
                 "type": "chart",
                 "title": custom_title or "Sales & Net Profit by Category",
                 "subtitle": "Revenue and profit by category",
-                "variant": "bar",
+                "variant": chart_variant if preferred_type == "chart" else "bar",
                 "allowVariantSwitch": True,
                 "primaryLabel": "Revenue (৳)",
                 "secondaryLabel": "Net Profit (৳)",
@@ -376,17 +692,37 @@ def build_widget_from_tool_result(
             }
         )
 
-    # 6. Order Status Breakdown -> donut
+    # 6. Order Status Breakdown -> donut, chart, progress-list, or table
     if tool_name == "get_order_status_breakdown":
         rows = tool_output.get("breakdown") or []
         if not rows:
             return None
+        if preferred_type == "chart":
+            return _build_generic_chart(
+                rows,
+                title=custom_title or "Orders by Status",
+                subtitle="Order count across statuses",
+                variant=chart_variant,
+            )
+        if preferred_type == "table":
+            return _build_generic_table(
+                rows,
+                title=custom_title or "Order Status Breakdown",
+                subtitle="Count, share, and value by status",
+                status_filter_key="status",
+            )
+        if preferred_type == "progress-list":
+            return _build_generic_progress_list(
+                rows,
+                title=custom_title or "Order Status Breakdown",
+                subtitle="Order volume by status",
+            )
         return validate_widget_spec(
             {
                 "id": _uid("status-donut"),
                 "type": "donut",
                 "title": custom_title or "Order Status Distribution",
-                "subtitle": "Live count by order status",
+                "subtitle": "Order count by status",
                 "centerLabel": "Total Orders",
                 "centerValue": str(tool_output.get("total_orders", sum(r["count"] for r in rows))),
                 "unit": "orders",
@@ -402,12 +738,24 @@ def build_widget_from_tool_result(
             }
         )
 
-    # 7. Payment Method Breakdown -> donut or progress-list
+    # 7. Payment Method Breakdown -> donut, chart, progress-list, or table
     if tool_name == "get_payment_method_breakdown":
         methods = tool_output.get("methods") or []
         if not methods:
             return None
-        total_orders = sum(int(m["orders"]) for m in methods)
+        if preferred_type == "chart":
+            return _build_generic_chart(
+                methods,
+                title=custom_title or "Payment Methods Volume",
+                subtitle="Total order volume by payment method",
+                variant=chart_variant,
+            )
+        if preferred_type == "table":
+            return _build_generic_table(
+                methods,
+                title=custom_title or "Payment Methods",
+                subtitle="Orders and volume by payment method",
+            )
         if preferred_type == "progress-list":
             max_v = max((float(m["total_volume"]) for m in methods), default=1.0) or 1.0
             return validate_widget_spec(
@@ -430,6 +778,7 @@ def build_widget_from_tool_result(
                     ],
                 }
             )
+        total_orders = sum(int(m["orders"]) for m in methods)
         return validate_widget_spec(
             {
                 "id": _uid("pay-donut"),
@@ -451,12 +800,24 @@ def build_widget_from_tool_result(
             }
         )
 
-    # 8. Customer Segment Breakdown -> donut or progress-list
+    # 8. Customer Segment Breakdown -> donut, chart, progress-list, or table
     if tool_name == "get_customer_segment_breakdown":
         segments = tool_output.get("segments") or []
         if not segments:
             return None
-        total_rev = sum(float(s["revenue"]) for s in segments)
+        if preferred_type == "chart":
+            return _build_generic_chart(
+                segments,
+                title=custom_title or "Revenue by Customer Segment",
+                subtitle="Fulfilled spend by segment",
+                variant=chart_variant,
+            )
+        if preferred_type == "table":
+            return _build_generic_table(
+                segments,
+                title=custom_title or "Customer Segment Breakdown",
+                subtitle="Customers, orders, and revenue by segment",
+            )
         if preferred_type == "progress-list":
             max_rev = max((float(s["revenue"]) for s in segments), default=1.0) or 1.0
             return validate_widget_spec(
@@ -479,6 +840,7 @@ def build_widget_from_tool_result(
                     ],
                 }
             )
+        total_rev = sum(float(s["revenue"]) for s in segments)
         return validate_widget_spec(
             {
                 "id": _uid("seg-donut"),
@@ -499,8 +861,20 @@ def build_widget_from_tool_result(
             }
         )
 
-    # 9. Repeat vs One-Time Customers -> donut
+    # 9. Repeat vs One-Time Customers -> donut or chart
     if tool_name == "get_repeat_vs_one_time_customers":
+        rows = [
+            {"label": "Repeat Buyers (2+)", "count": int(tool_output.get("repeat_buyers", 0))},
+            {"label": "One-Time Buyers", "count": int(tool_output.get("one_time_buyers", 0))},
+            {"label": "Zero Orders", "count": int(tool_output.get("zero_order_customers", 0))},
+        ]
+        if preferred_type == "chart":
+            return _build_generic_chart(
+                rows,
+                title=custom_title or "Customer Retention",
+                subtitle=f"Repeat buyer rate: {tool_output.get('repeat_buyer_rate_pct', 0)}%",
+                variant=chart_variant,
+            )
         return validate_widget_spec(
             {
                 "id": _uid("ret-donut"),
@@ -511,24 +885,9 @@ def build_widget_from_tool_result(
                 "centerValue": f"{tool_output.get('repeat_buyer_rate_pct', 0)}%",
                 "unit": "customers",
                 "slices": [
-                    {
-                        "id": "rep",
-                        "label": "Repeat Buyers (2+)",
-                        "value": int(tool_output.get("repeat_buyers", 0)),
-                        "color": "#0d9488",
-                    },
-                    {
-                        "id": "one",
-                        "label": "One-Time Buyers",
-                        "value": int(tool_output.get("one_time_buyers", 0)),
-                        "color": "#0284c7",
-                    },
-                    {
-                        "id": "zero",
-                        "label": "Zero Orders",
-                        "value": int(tool_output.get("zero_order_customers", 0)),
-                        "color": "#64748b",
-                    },
+                    {"id": "rep", "label": "Repeat Buyers (2+)", "value": rows[0]["count"], "color": "#0d9488"},
+                    {"id": "one", "label": "One-Time Buyers", "value": rows[1]["count"], "color": "#0284c7"},
+                    {"id": "zero", "label": "Zero Orders", "value": rows[2]["count"], "color": "#64748b"},
                 ],
             }
         )
@@ -570,10 +929,23 @@ def build_widget_from_tool_result(
             }
         )
 
-    # 11. Cancelled / Refunded Analysis -> insight card
+    # 11. Cancelled / Refunded Analysis -> insight card (or chart/table if explicitly requested)
     if tool_name == "get_cancelled_refunded_analysis":
-        by_status = tool_output.get("by_status") or []
         top_cats = tool_output.get("top_affected_categories") or []
+        if preferred_type == "chart" and top_cats:
+            return _build_generic_chart(
+                top_cats,
+                title=custom_title or "Lost Value by Category",
+                subtitle="Cancelled & refunded orders",
+                variant=chart_variant,
+            )
+        if preferred_type == "table" and top_cats:
+            return _build_generic_table(
+                top_cats,
+                title=custom_title or "Top Affected Categories",
+                subtitle="Cancelled & refunded orders impact",
+            )
+        by_status = tool_output.get("by_status") or []
         highlights = [
             f"{s['status']}: {s['orders']} orders ({_fmt_currency(s['lost_revenue'])} lost)"
             for s in by_status
@@ -598,7 +970,7 @@ def build_widget_from_tool_result(
             }
         )
 
-    # 12. Brand Performance -> bar chart or table
+    # 12. Brand Performance -> chart, donut, progress-list, or table
     if tool_name == "get_brand_performance":
         brands = tool_output.get("brands") or []
         if not brands:
@@ -609,13 +981,25 @@ def build_widget_from_tool_result(
                 title=custom_title or "Brand Performance",
                 subtitle="Revenue, units sold, and inventory value by brand",
             )
+        if preferred_type == "donut":
+            return _build_generic_donut(
+                brands,
+                title=custom_title or "Revenue Share by Brand",
+                subtitle="Top brands by fulfilled revenue",
+            )
+        if preferred_type == "progress-list":
+            return _build_generic_progress_list(
+                brands,
+                title=custom_title or "Brand Performance",
+                subtitle="Fulfilled revenue by brand",
+            )
         return validate_widget_spec(
             {
                 "id": _uid("brand-chart"),
                 "type": "chart",
                 "title": custom_title or "Revenue by Brand",
                 "subtitle": "Top brands by fulfilled revenue",
-                "variant": "bar",
+                "variant": chart_variant if preferred_type == "chart" else "bar",
                 "allowVariantSwitch": True,
                 "primaryLabel": "Revenue (৳)",
                 "valuePrefix": "৳",
@@ -626,15 +1010,29 @@ def build_widget_from_tool_result(
             }
         )
 
-    # 13. Sales by Region -> progress-list or table
+    # 13. Sales by Region -> progress-list, chart, donut, or table
     if tool_name == "get_sales_by_region":
         regions = tool_output.get("regions") or []
         if not regions:
             return None
+        region_kind = str(tool_output.get("group_by", "country")).title()
+        if preferred_type == "chart":
+            return _build_generic_chart(
+                regions,
+                title=custom_title or f"Sales by {region_kind}",
+                subtitle="Fulfilled revenue by geography",
+                variant=chart_variant,
+            )
+        if preferred_type == "donut":
+            return _build_generic_donut(
+                regions,
+                title=custom_title or f"Sales Share by {region_kind}",
+                subtitle="Top geographies by revenue",
+            )
         if preferred_type == "table":
             return _build_generic_table(
                 regions,
-                title=custom_title or f"Top Regions ({tool_output.get('group_by', 'country').title()})",
+                title=custom_title or f"Top Regions ({region_kind})",
                 subtitle="Revenue and order volume by geography",
             )
         max_rev = max((float(r["revenue"]) for r in regions), default=1.0) or 1.0
@@ -642,7 +1040,7 @@ def build_widget_from_tool_result(
             {
                 "id": _uid("reg-prog"),
                 "type": "progress-list",
-                "title": custom_title or f"Top Sales by {tool_output.get('group_by', 'country').title()}",
+                "title": custom_title or f"Top Sales by {region_kind}",
                 "subtitle": "Fulfilled revenue & order count",
                 "items": [
                     {
@@ -659,7 +1057,31 @@ def build_widget_from_tool_result(
             }
         )
 
-    # 14. Table-oriented tools
+    # 14. Flexible rendering for ALL other tools (orders, products, customers, SQL, etc.)
+    rows = _extract_rows_from_tool_output(tool_output)
+    if preferred_type == "insight":
+        return _build_generic_insight(tool_name, tool_output, title=default_title)
+    if rows and preferred_type == "chart":
+        return _build_generic_chart(
+            rows,
+            title=default_title,
+            subtitle="Store analytics chart",
+            variant=chart_variant,
+        )
+    if rows and preferred_type == "donut":
+        return _build_generic_donut(
+            rows,
+            title=default_title,
+            subtitle="Proportional breakdown",
+        )
+    if rows and preferred_type == "progress-list":
+        return _build_generic_progress_list(
+            rows,
+            title=default_title,
+            subtitle="Ranked comparison",
+        )
+
+    # Default specialized tables
     if tool_name == "get_recent_orders":
         return _build_generic_table(
             tool_output.get("orders") or [],
@@ -693,32 +1115,9 @@ def build_widget_from_tool_result(
         )
 
     if tool_name in ("search_products", "get_top_selling_products", "get_most_profitable_products"):
-        products = tool_output.get("products") or []
-        if tool_name == "get_top_selling_products" and preferred_type == "chart":
-            return validate_widget_spec(
-                {
-                    "id": _uid("top-prod-chart"),
-                    "type": "chart",
-                    "title": custom_title or "Top Selling Products",
-                    "subtitle": f"Ranked by {tool_output.get('metric', 'revenue')}",
-                    "variant": "bar",
-                    "allowVariantSwitch": True,
-                    "primaryLabel": "Revenue (৳)" if tool_output.get("metric") != "quantity" else "Units Sold",
-                    "valuePrefix": "৳" if tool_output.get("metric") != "quantity" else "",
-                    "data": [
-                        {
-                            "label": str(p["sku"]),
-                            "primary": float(
-                                p["revenue"] if tool_output.get("metric") != "quantity" else p["units_sold"]
-                            ),
-                        }
-                        for p in products[:10]
-                    ],
-                }
-            )
         return _build_generic_table(
-            products,
-            title=custom_title or tool_name.replace("_", " ").title(),
+            tool_output.get("products") or [],
+            title=default_title,
             subtitle="Store product catalog",
         )
 
@@ -755,7 +1154,7 @@ def build_widget_from_tool_result(
     if tool_name in ("get_top_customers", "search_customers", "get_inactive_customers"):
         return _build_generic_table(
             tool_output.get("customers") or [],
-            title=custom_title or tool_name.replace("_", " ").title(),
+            title=default_title,
             subtitle="Customer directory",
             status_filter_key="segment",
         )

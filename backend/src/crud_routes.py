@@ -6,9 +6,9 @@ from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
-from sqlalchemy import func, or_, select
+from sqlalchemy import delete, func, or_, select
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session, joinedload
+from sqlalchemy.orm import Session, joinedload, selectinload
 
 from .database import get_db
 from .db_models import Customer, Order, OrderItem, Product
@@ -209,33 +209,37 @@ def delete_product(product_id: int, db: Session = Depends(get_db)) -> dict[str, 
 def bulk_delete_products(
     payload: BulkDeleteRequest, db: Session = Depends(get_db)
 ) -> dict[str, Any]:
-    deleted_ids: list[int] = []
-    skipped_ids: list[int] = []
     unique_ids = list(dict.fromkeys(payload.ids))
+    existing_ids = set(
+        db.execute(select(Product.id).where(Product.id.in_(unique_ids))).scalars().all()
+    )
+    referenced_ids = set(
+        db.execute(
+            select(OrderItem.product_id)
+            .where(OrderItem.product_id.in_(existing_ids))
+            .distinct()
+        )
+        .scalars()
+        .all()
+    ) if existing_ids else set()
 
-    for pid in unique_ids:
-        product = db.get(Product, pid)
-        if product is None:
-            continue
-        try:
-            with db.begin_nested():
-                db.delete(product)
-                db.flush()
-            deleted_ids.append(pid)
-        except IntegrityError:
-            skipped_ids.append(pid)
+    deletable_ids = [pid for pid in unique_ids if pid in existing_ids and pid not in referenced_ids]
+    skipped_ids = [pid for pid in unique_ids if pid in referenced_ids]
 
-    db.commit()
+    if deletable_ids:
+        db.execute(delete(Product).where(Product.id.in_(deletable_ids)))
+        db.commit()
+
     return {
-        "deleted_count": len(deleted_ids),
-        "deleted_ids": deleted_ids,
+        "deleted_count": len(deletable_ids),
+        "deleted_ids": deletable_ids,
         "skipped_count": len(skipped_ids),
         "skipped_ids": skipped_ids,
         "message": (
-            f"Deleted {len(deleted_ids)} product(s). "
+            f"Deleted {len(deletable_ids)} product(s). "
             f"Skipped {len(skipped_ids)} product(s) linked to existing orders."
             if skipped_ids
-            else f"Deleted {len(deleted_ids)} product(s)."
+            else f"Deleted {len(deletable_ids)} product(s)."
         ),
     }
 
@@ -399,33 +403,37 @@ def delete_customer(customer_id: int, db: Session = Depends(get_db)) -> dict[str
 def bulk_delete_customers(
     payload: BulkDeleteRequest, db: Session = Depends(get_db)
 ) -> dict[str, Any]:
-    deleted_ids: list[int] = []
-    skipped_ids: list[int] = []
     unique_ids = list(dict.fromkeys(payload.ids))
+    existing_ids = set(
+        db.execute(select(Customer.id).where(Customer.id.in_(unique_ids))).scalars().all()
+    )
+    referenced_ids = set(
+        db.execute(
+            select(Order.customer_id)
+            .where(Order.customer_id.in_(existing_ids))
+            .distinct()
+        )
+        .scalars()
+        .all()
+    ) if existing_ids else set()
 
-    for cid in unique_ids:
-        customer = db.get(Customer, cid)
-        if customer is None:
-            continue
-        try:
-            with db.begin_nested():
-                db.delete(customer)
-                db.flush()
-            deleted_ids.append(cid)
-        except IntegrityError:
-            skipped_ids.append(cid)
+    deletable_ids = [cid for cid in unique_ids if cid in existing_ids and cid not in referenced_ids]
+    skipped_ids = [cid for cid in unique_ids if cid in referenced_ids]
 
-    db.commit()
+    if deletable_ids:
+        db.execute(delete(Customer).where(Customer.id.in_(deletable_ids)))
+        db.commit()
+
     return {
-        "deleted_count": len(deleted_ids),
-        "deleted_ids": deleted_ids,
+        "deleted_count": len(deletable_ids),
+        "deleted_ids": deletable_ids,
         "skipped_count": len(skipped_ids),
         "skipped_ids": skipped_ids,
         "message": (
-            f"Deleted {len(deleted_ids)} customer(s). "
+            f"Deleted {len(deletable_ids)} customer(s). "
             f"Skipped {len(skipped_ids)} customer(s) with existing orders."
             if skipped_ids
-            else f"Deleted {len(deleted_ids)} customer(s)."
+            else f"Deleted {len(deletable_ids)} customer(s)."
         ),
     }
 
@@ -523,14 +531,13 @@ def list_orders(
         db.execute(
             stmt.options(
                 joinedload(Order.customer),
-                joinedload(Order.items).joinedload(OrderItem.product),
+                selectinload(Order.items).joinedload(OrderItem.product),
             )
             .where(*filters)
             .order_by(Order.ordered_at.desc(), Order.id.desc())
             .offset((page - 1) * page_size)
             .limit(page_size)
         )
-        .unique()
         .scalars()
         .all()
     )
@@ -548,10 +555,18 @@ def create_order(payload: OrderCreate, db: Session = Depends(get_db)) -> dict[st
     if customer is None:
         raise HTTPException(status_code=404, detail="Selected customer not found.")
 
+    product_ids = list({item_in.product_id for item_in in payload.items})
+    products_by_id = {
+        p.id: p
+        for p in db.execute(select(Product).where(Product.id.in_(product_ids)))
+        .scalars()
+        .all()
+    }
+
     order_items: list[OrderItem] = []
     subtotal = Decimal("0.00")
     for item_in in payload.items:
-        product = db.get(Product, item_in.product_id)
+        product = products_by_id.get(item_in.product_id)
         if product is None:
             raise HTTPException(
                 status_code=404, detail=f"Product #{item_in.product_id} not found."
@@ -631,10 +646,17 @@ def update_order(
         order.payment_method = payload.payment_method
 
     if payload.items is not None:
+        product_ids = list({item_in.product_id for item_in in payload.items})
+        products_by_id = {
+            p.id: p
+            for p in db.execute(select(Product).where(Product.id.in_(product_ids)))
+            .scalars()
+            .all()
+        }
         order.items.clear()
         subtotal = Decimal("0.00")
         for item_in in payload.items:
-            product = db.get(Product, item_in.product_id)
+            product = products_by_id.get(item_in.product_id)
             if product is None:
                 raise HTTPException(
                     status_code=404, detail=f"Product #{item_in.product_id} not found."
@@ -689,16 +711,14 @@ def delete_order(order_id: int, db: Session = Depends(get_db)) -> dict[str, Any]
 def bulk_delete_orders(
     payload: BulkDeleteRequest, db: Session = Depends(get_db)
 ) -> dict[str, Any]:
-    deleted_ids: list[int] = []
     unique_ids = list(dict.fromkeys(payload.ids))
-
-    for oid in unique_ids:
-        order = db.get(Order, oid)
-        if order is None:
-            continue
-        db.delete(order)
-        deleted_ids.append(oid)
-
+    deleted_ids = list(
+        db.execute(
+            delete(Order).where(Order.id.in_(unique_ids)).returning(Order.id)
+        )
+        .scalars()
+        .all()
+    )
     db.commit()
     return {
         "deleted_count": len(deleted_ids),

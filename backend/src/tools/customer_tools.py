@@ -4,7 +4,7 @@ from typing import Any
 
 from langchain_core.tools import tool
 from pydantic import BaseModel, Field
-from sqlalchemy import desc, func, or_, select
+from sqlalchemy import case, desc, func, or_, select
 
 from ..database import get_session_factory
 from ..db_models import Customer, Order
@@ -276,19 +276,34 @@ def get_repeat_vs_one_time_customers() -> dict[str, Any]:
     try:
         session_local = get_session_factory()
         with session_local() as db:
-            rows = db.execute(
+            per_cust = (
                 select(
-                    Customer.id,
+                    Customer.id.label("cid"),
                     func.count(Order.id).label("order_count"),
                 )
                 .outerjoin(Order, Order.customer_id == Customer.id)
                 .group_by(Customer.id)
-            ).all()
+                .subquery()
+            )
+            agg = db.execute(
+                select(
+                    func.count(per_cust.c.cid).label("total"),
+                    func.coalesce(
+                        func.sum(case((per_cust.c.order_count >= 2, 1), else_=0)), 0
+                    ).label("repeat_buyers"),
+                    func.coalesce(
+                        func.sum(case((per_cust.c.order_count == 1, 1), else_=0)), 0
+                    ).label("one_time_buyers"),
+                    func.coalesce(
+                        func.sum(case((per_cust.c.order_count == 0, 1), else_=0)), 0
+                    ).label("zero_order_customers"),
+                )
+            ).one()
 
-            total = len(rows)
-            repeat_buyers = sum(1 for r in rows if int(r.order_count) >= 2)
-            one_time_buyers = sum(1 for r in rows if int(r.order_count) == 1)
-            no_order_customers = sum(1 for r in rows if int(r.order_count) == 0)
+            total = int(agg.total or 0)
+            repeat_buyers = int(agg.repeat_buyers or 0)
+            one_time_buyers = int(agg.one_time_buyers or 0)
+            no_order_customers = int(agg.zero_order_customers or 0)
             active_buyers = repeat_buyers + one_time_buyers
 
             return ok_response(

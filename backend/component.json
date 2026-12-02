@@ -1,112 +1,37 @@
 {
   "widgets": [
     {
-      "id": "tbl-c4f7b4",
-      "type": "table",
+      "id": "profit-kpi-599cc3",
+      "type": "stat-grid",
       "pinned": false,
-      "title": "Recent Orders",
-      "subtitle": "Latest store orders",
-      "searchable": true,
-      "columns": [
+      "title": "Profit and Loss Summary",
+      "columns": 3,
+      "items": [
         {
-          "key": "order_number",
-          "label": "Order",
-          "format": "mono",
-          "align": "left",
-          "sortable": true
+          "id": "p-rev",
+          "label": "Gross Revenue",
+          "value": "৳50,297.20",
+          "change": "fulfilled",
+          "trend": "up",
+          "icon": "dollar"
         },
         {
-          "key": "customer_name",
-          "label": "Customer",
-          "format": "text",
-          "align": "left",
-          "sortable": true
+          "id": "p-cogs",
+          "label": "Total COGS",
+          "value": "৳30,744.23",
+          "change": "product cost",
+          "trend": "neutral",
+          "icon": "activity"
         },
         {
-          "key": "payment_method",
-          "label": "Payment",
-          "format": "text",
-          "align": "left",
-          "sortable": true
-        },
-        {
-          "key": "total_amount",
-          "label": "Total",
-          "format": "currency",
-          "align": "right",
-          "sortable": true
-        },
-        {
-          "key": "status",
-          "label": "Status",
-          "format": "badge",
-          "align": "left",
-          "sortable": true
+          "id": "p-net",
+          "label": "Net Profit",
+          "value": "৳19,552.97",
+          "change": "38.9% margin",
+          "trend": "up",
+          "icon": "trending"
         }
-      ],
-      "rows": [
-        {
-          "id": 86,
-          "order_number": "ORD-10086",
-          "customer_name": "Rebecca Ramsey",
-          "customer_segment": "Retail",
-          "status": "Completed",
-          "payment_method": "Mobile Pay",
-          "subtotal": 5619.69,
-          "discount_amount": 561.97,
-          "total_amount": 5057.72,
-          "ordered_at": "2026-06-08T12:04:07.031691+06:00"
-        },
-        {
-          "id": 178,
-          "order_number": "ORD-10178",
-          "customer_name": "Jocelyn Wright",
-          "customer_segment": "SMB",
-          "status": "Processing",
-          "payment_method": "Invoice",
-          "subtotal": 3253.95,
-          "discount_amount": 162.7,
-          "total_amount": 3091.25,
-          "ordered_at": "2026-06-07T23:39:07.031691+06:00"
-        },
-        {
-          "id": 162,
-          "order_number": "ORD-10162",
-          "customer_name": "Rodney Morales",
-          "customer_segment": "Enterprise",
-          "status": "Completed",
-          "payment_method": "Card",
-          "subtotal": 4326.04,
-          "discount_amount": 216.3,
-          "total_amount": 4109.74,
-          "ordered_at": "2026-06-07T10:07:07.031691+06:00"
-        },
-        {
-          "id": 33,
-          "order_number": "ORD-10033",
-          "customer_name": "Robert Costa",
-          "customer_segment": "Retail",
-          "status": "Shipped",
-          "payment_method": "Invoice",
-          "subtotal": 5312.85,
-          "discount_amount": 796.93,
-          "total_amount": 4515.92,
-          "ordered_at": "2026-06-06T04:00:07.031691+06:00"
-        },
-        {
-          "id": 71,
-          "order_number": "ORD-10071",
-          "customer_name": "Brent Jordan",
-          "customer_segment": "Retail",
-          "status": "Pending",
-          "payment_method": "Invoice",
-          "subtotal": 961.68,
-          "discount_amount": 96.17,
-          "total_amount": 865.51,
-          "ordered_at": "2026-06-05T17:56:07.031691+06:00"
-        }
-      ],
-      "statusFilterKey": "status"
+      ]
     }
   ]
 }

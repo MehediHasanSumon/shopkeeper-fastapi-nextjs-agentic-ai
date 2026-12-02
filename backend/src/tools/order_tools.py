@@ -5,7 +5,7 @@ from typing import Any
 from langchain_core.tools import tool
 from pydantic import BaseModel, Field
 from sqlalchemy import desc, func, select
-from sqlalchemy.orm import joinedload
+from sqlalchemy.orm import joinedload, selectinload
 
 from ..database import get_session_factory
 from ..db_models import Customer, Order, OrderItem, Product
@@ -118,11 +118,10 @@ def get_order_details(order_number: str) -> dict[str, Any]:
                     select(Order)
                     .options(
                         joinedload(Order.customer),
-                        joinedload(Order.items).joinedload(OrderItem.product),
+                        selectinload(Order.items).joinedload(OrderItem.product),
                     )
                     .where(func.upper(Order.order_number) == normalized)
                 )
-                .unique()
                 .scalar_one_or_none()
             )
 
