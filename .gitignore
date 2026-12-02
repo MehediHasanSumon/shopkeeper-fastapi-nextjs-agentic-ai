@@ -35,4 +35,6 @@ pnpm-debug.log*
 Thumbs.db
 .vscode/
 .idea/
+# Runtime dashboard state
 component.json
+backend/component.json
